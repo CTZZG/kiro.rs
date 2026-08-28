@@ -219,6 +219,19 @@ impl KiroCredentials {
             .unwrap_or(config.effective_api_region())
     }
 
+    /// 获取有效端点名称：凭据级配置优先，其次使用全局默认值。
+    pub fn effective_endpoint<'a>(&'a self, config: &'a Config) -> &'a str {
+        self.endpoint
+            .as_deref()
+            .unwrap_or(&config.default_endpoint)
+    }
+
+    /// 当前凭据是否使用 Kiro CLI 端点。
+    pub fn uses_cli_endpoint(&self, config: &Config) -> bool {
+        self.effective_endpoint(config)
+            .eq_ignore_ascii_case(crate::kiro::endpoint::cli::CLI_ENDPOINT_NAME)
+    }
+
     /// 获取有效的代理配置
     /// 优先级：凭据代理 > 全局代理 > 无代理
     /// 特殊值 "direct" 表示显式不使用代理（即使全局配置了代理）
@@ -825,6 +838,20 @@ mod tests {
         creds.region = Some("cred-region".to_string());
 
         assert_eq!(creds.effective_api_region(&config), "config-region");
+    }
+
+    #[test]
+    fn test_effective_endpoint_prefers_credential_then_global_default() {
+        let mut config = Config::default();
+        config.default_endpoint = "cli".to_string();
+
+        let mut creds = KiroCredentials::default();
+        assert_eq!(creds.effective_endpoint(&config), "cli");
+        assert!(creds.uses_cli_endpoint(&config));
+
+        creds.endpoint = Some("ide".to_string());
+        assert_eq!(creds.effective_endpoint(&config), "ide");
+        assert!(!creds.uses_cli_endpoint(&config));
     }
 
     #[test]

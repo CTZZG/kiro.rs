@@ -207,6 +207,16 @@ impl Config {
         self.api_region.as_deref().unwrap_or(&self.region)
     }
 
+    /// Kiro CLI 版本，可通过 `endpoints.cli.version` 覆盖。
+    pub fn kiro_cli_version(&self) -> &str {
+        self.endpoints
+            .get(crate::kiro::endpoint::cli::CLI_ENDPOINT_NAME)
+            .and_then(|value| value.get("version"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("1.29.3")
+    }
+
     /// 从文件加载配置
     pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
@@ -238,5 +248,22 @@ impl Config {
         let content = serde_json::to_string_pretty(self).context("序列化配置失败")?;
         fs::write(path, content).with_context(|| format!("写入配置文件失败: {}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn kiro_cli_version_uses_default_and_endpoint_override() {
+        let mut config = Config::default();
+        assert_eq!(config.kiro_cli_version(), "1.29.3");
+
+        config.endpoints.insert(
+            "cli".to_string(),
+            serde_json::json!({"version": "9.9.9"}),
+        );
+        assert_eq!(config.kiro_cli_version(), "9.9.9");
     }
 }

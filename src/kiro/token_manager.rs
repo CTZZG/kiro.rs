@@ -138,6 +138,19 @@ pub(crate) async fn refresh_token(
     }
 }
 
+/// 生成 Social Token 刷新的客户端标识。
+fn social_refresh_user_agent(
+    credentials: &KiroCredentials,
+    config: &Config,
+    machine_id: &str,
+) -> String {
+    if credentials.uses_cli_endpoint(config) {
+        "Kiro-CLI".to_string()
+    } else {
+        format!("KiroIDE-{}-{}", config.kiro_version, machine_id)
+    }
+}
+
 /// 刷新 Social Token
 async fn refresh_social_token(
     credentials: &KiroCredentials,
@@ -153,27 +166,32 @@ async fn refresh_social_token(
     let refresh_url = format!("https://prod.{}.auth.desktop.kiro.dev/refreshToken", region);
     let refresh_domain = format!("prod.{}.auth.desktop.kiro.dev", region);
     let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = &config.kiro_version;
+    let cli_mode = credentials.uses_cli_endpoint(config);
+    let user_agent = social_refresh_user_agent(credentials, config, &machine_id);
 
     let client = build_client(proxy, 60, config.tls_backend)?;
     let body = RefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
 
-    let response = client
+    let mut request = client
         .post(&refresh_url)
-        .header("Accept", "application/json, text/plain, */*")
         .header("Content-Type", "application/json")
-        .header(
-            "User-Agent",
-            format!("KiroIDE-{}-{}", kiro_version, machine_id),
-        )
-        .header("Accept-Encoding", "gzip, compress, deflate, br")
-        .header("host", &refresh_domain)
-        .header("Connection", "close")
-        .json(&body)
-        .send()
-        .await?;
+        .header("User-Agent", user_agent);
+
+    request = if cli_mode {
+        request
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "gzip")
+    } else {
+        request
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Encoding", "gzip, compress, deflate, br")
+            .header("host", &refresh_domain)
+            .header("Connection", "close")
+    };
+
+    let response = request.json(&body).send().await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -325,9 +343,14 @@ fn build_usage_limits_url(credentials: &KiroCredentials, config: &Config) -> Str
         "q.{}.amazonaws.com",
         credentials.effective_api_region(config)
     );
+    let origin = if credentials.uses_cli_endpoint(config) {
+        "KIRO_CLI"
+    } else {
+        "AI_EDITOR"
+    };
     let mut url = format!(
-        "https://{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
-        host
+        "https://{}/getUsageLimits?origin={}&resourceType=AGENTIC_REQUEST",
+        host, origin
     );
 
     if let Some(profile_arn) = credentials.profile_arn_for_request() {
@@ -349,22 +372,38 @@ pub(crate) async fn get_usage_limits(
     let region = credentials.effective_api_region(config);
     let host = format!("q.{}.amazonaws.com", region);
     let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = &config.kiro_version;
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
 
     // 构建 URL
     let url = build_usage_limits_url(credentials, config);
 
     // 构建 User-Agent headers
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!(
-        "aws-sdk-js/1.0.0 KiroIDE-{}-{}",
-        kiro_version, machine_id
-    );
+    let (user_agent, amz_user_agent) = if credentials.uses_cli_endpoint(config) {
+        (
+            format!(
+                "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererruntime/0.1.14474 os/{} lang/rust/1.92.0 md/appVersion-{} app/AmazonQ-For-CLI",
+                std::env::consts::OS,
+                config.kiro_cli_version()
+            ),
+            format!(
+                "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererruntime/0.1.14474 os/{} lang/rust/1.92.0 m/F app/AmazonQ-For-CLI",
+                std::env::consts::OS
+            ),
+        )
+    } else {
+        (
+            format!(
+                "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
+                config.system_version,
+                config.node_version,
+                config.kiro_version,
+                machine_id
+            ),
+            format!(
+                "aws-sdk-js/1.0.0 KiroIDE-{}-{}",
+                config.kiro_version, machine_id
+            ),
+        )
+    };
 
     let client = build_client(proxy, 60, config.tls_backend)?;
 
@@ -2628,6 +2667,22 @@ mod tests {
         let url = build_usage_limits_url(&credentials, &config);
         assert!(url.contains("q.us-east-1.amazonaws.com/getUsageLimits"));
         assert!(!url.contains("profileArn="));
+    }
+
+    #[test]
+    fn test_cli_endpoint_uses_cli_refresh_identity_and_usage_origin() {
+        let config = Config::default();
+        let credentials = KiroCredentials {
+            endpoint: Some("cli".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            social_refresh_user_agent(&credentials, &config, "machine"),
+            "Kiro-CLI"
+        );
+        let url = build_usage_limits_url(&credentials, &config);
+        assert!(url.contains("origin=KIRO_CLI"));
     }
 
     #[test]

@@ -206,6 +206,7 @@ docker-compose up
 | `loadBalancingMode` | string | `priority` | 负载均衡模式：`priority`（按优先级）或 `balanced`（均衡分配） |
 | `extractThinking` | boolean | `true` | 非流式响应的 thinking 块提取。启用后 `<thinking>` 标签会被解析为独立的 `thinking` 内容块 |
 | `defaultEndpoint` | string | `ide` | 默认 Kiro 端点。凭据未显式指定 `endpoint` 时使用。支持：`ide`、`cli` |
+| `endpoints.cli.version` | string | `1.29.3` | CLI 请求使用的 Kiro CLI 版本标识 |
 
 完整配置示例：
 
@@ -222,6 +223,7 @@ docker-compose up
    "nodeVersion": "22.21.1",
    "authRegion": "us-east-1",
    "apiRegion": "us-east-1",
+   "endpoints": {"cli": {"version": "1.29.3"}},
    "countTokensApiUrl": "https://api.example.com/v1/messages/count_tokens",
    "countTokensApiKey": "sk-your-count-tokens-api-key",
    "countTokensAuthType": "x-api-key",

@@ -26,14 +26,15 @@ impl CliEndpoint {
     fn user_agent(&self, ctx: &RequestContext<'_>) -> String {
         format!(
             "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.14474 os/{} lang/rust/1.92.0 md/appVersion-{} app/AmazonQ-For-CLI",
-            ctx.config.system_version, ctx.config.kiro_version
+            std::env::consts::OS,
+            ctx.config.kiro_cli_version()
         )
     }
 
-    fn x_amz_user_agent(&self, ctx: &RequestContext<'_>) -> String {
+    fn x_amz_user_agent(&self) -> String {
         format!(
             "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.14474 os/{} lang/rust/1.92.0 m/F app/AmazonQ-For-CLI",
-            ctx.config.system_version
+            std::env::consts::OS
         )
     }
 }
@@ -67,8 +68,8 @@ impl KiroEndpoint for CliEndpoint {
                 "x-amz-target",
                 "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
             )
-            .header("x-amzn-codewhisperer-optout", "true")
-            .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
+            .header("x-amzn-codewhisperer-optout", "false")
+            .header("x-amz-user-agent", self.x_amz_user_agent())
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
             .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
@@ -83,7 +84,7 @@ impl KiroEndpoint for CliEndpoint {
 
     fn decorate_mcp(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder {
         let mut req = req
-            .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
+            .header("x-amz-user-agent", self.x_amz_user_agent())
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
             .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
@@ -175,7 +176,10 @@ fn transform_cli_body(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::transform_cli_body;
+    use super::{CliEndpoint, transform_cli_body};
+    use crate::kiro::endpoint::{KiroEndpoint, RequestContext};
+    use crate::kiro::model::credentials::KiroCredentials;
+    use crate::model::config::Config;
     use serde_json::Value;
 
     #[test]
@@ -197,6 +201,44 @@ mod tests {
         assert!(
             state["currentMessage"]["userInputMessage"]["userInputMessageContext"]["envState"]
                 .is_object()
+        );
+    }
+
+    #[test]
+    fn decorates_request_with_captured_cli_headers() {
+        let mut config = Config::default();
+        config.endpoints.insert(
+            "cli".to_string(),
+            serde_json::json!({"version": "9.9.9"}),
+        );
+        let credentials = KiroCredentials {
+            endpoint: Some("cli".to_string()),
+            ..Default::default()
+        };
+        let context = RequestContext {
+            credentials: &credentials,
+            token: "test-token",
+            machine_id: "test-machine",
+            config: &config,
+        };
+        let request = CliEndpoint::new()
+            .decorate_api(reqwest::Client::new().post("https://example.com"), &context)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            request.headers()["x-amzn-codewhisperer-optout"],
+            "false"
+        );
+        assert_eq!(
+            CliEndpoint::new().api_content_type(),
+            "application/x-amz-json-1.0"
+        );
+        assert!(
+            request.headers()["user-agent"]
+                .to_str()
+                .unwrap()
+                .contains("md/appVersion-9.9.9")
         );
     }
 }
