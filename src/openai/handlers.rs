@@ -649,6 +649,7 @@ fn count_response_input_items(input: Option<&ResponseInput>) -> usize {
     match input {
         Some(ResponseInput::Text(_)) => 1,
         Some(ResponseInput::Items(items)) => items.len(),
+        Some(ResponseInput::Item(_)) => 1,
         None => 0,
     }
 }

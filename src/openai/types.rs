@@ -61,6 +61,7 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub stream: bool,
     pub max_output_tokens: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_optional_response_tools")]
     pub tools: Option<Vec<ResponseToolDefinition>>,
     pub tool_choice: Option<serde_json::Value>,
     pub user: Option<String>,
@@ -73,6 +74,7 @@ pub struct ResponsesRequest {
 pub enum ResponseInput {
     Text(String),
     Items(Vec<ResponseInputItem>),
+    Item(ResponseInputItem),
 }
 
 /// Responses 输入项
@@ -90,14 +92,54 @@ pub struct ResponseInputItem {
     pub output: Option<ResponseOutputContent>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_json_string")]
     pub arguments: Option<String>,
     #[serde(default)]
     pub input: Option<String>,
     #[serde(default)]
     pub namespace: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_response_tools")]
     pub tools: Option<Vec<ResponseToolDefinition>>,
+    #[serde(flatten)]
+    pub extra: std::collections::HashMap<String, serde_json::Value>,
+}
+
+fn deserialize_optional_json_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        serde_json::Value::String(text) => text,
+        other => other.to_string(),
+    }))
+}
+
+/// Decode a Responses tool list while tolerating non-object metadata entries.
+/// Responses Lite may carry hosted-tool descriptors alongside callable
+/// functions, so a stray non-object entry must not reject the whole request.
+fn deserialize_optional_response_tools<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<ResponseToolDefinition>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let Some(values) = values else {
+        return Ok(None);
+    };
+
+    let mut tools = Vec::with_capacity(values.len());
+    for value in values {
+        if !value.is_object() {
+            continue;
+        }
+        let tool = serde_json::from_value::<ResponseToolDefinition>(value)
+            .map_err(serde::de::Error::custom)?;
+        tools.push(tool);
+    }
+
+    Ok(Some(tools))
 }
 
 /// Responses 消息内容
@@ -106,17 +148,39 @@ pub struct ResponseInputItem {
 pub enum ResponseItemContent {
     Text(String),
     Parts(Vec<ResponseContentPart>),
+    Json(serde_json::Value),
 }
 
 /// Responses 文本/图像内容块
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponseContentPart {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub part_type: String,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub image_url: Option<ImageUrlField>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default, rename = "mimeType", alias = "mime_type")]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub input_audio: Option<serde_json::Value>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub file_data: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub encrypted_content: Option<String>,
 }
 
 /// Responses 工具输出
@@ -125,15 +189,39 @@ pub struct ResponseContentPart {
 pub enum ResponseOutputContent {
     Text(String),
     Parts(Vec<ResponseOutputPart>),
+    Json(serde_json::Value),
 }
 
 /// Responses 工具输出块
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponseOutputPart {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub part_type: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<ImageUrlField>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default, rename = "mimeType", alias = "mime_type")]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub input_audio: Option<serde_json::Value>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub file_data: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub encrypted_content: Option<String>,
 }
 
 /// 流式选项
@@ -208,9 +296,9 @@ pub struct ChatToolDefinition {
 }
 
 /// Responses 函数工具定义（name/description/parameters 位于顶层）
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ResponseToolDefinition {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub tool_type: String,
     #[serde(default)]
     pub name: String,
