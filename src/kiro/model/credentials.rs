@@ -18,6 +18,10 @@ pub struct KiroCredentials {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
 
+    /// 凭据自定义名称（可选，用于 Admin UI 显示）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
     /// 访问令牌
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -272,6 +276,29 @@ impl KiroCredentials {
                 .map(|m| m.eq_ignore_ascii_case("api_key") || m.eq_ignore_ascii_case("apikey"))
                 .unwrap_or(false)
     }
+
+    /// 检查是否为 AWS SSO OIDC / Builder 凭据。
+    ///
+    /// 这类凭据在实际请求阶段不应携带 `profileArn` 相关 header/body/query 参数，
+    /// 否则可能被上游判定为无效 bearer token。
+    pub fn is_aws_sso_oidc_credential(&self) -> bool {
+        self.auth_method
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("builder-id") || m.eq_ignore_ascii_case("idc"))
+            .unwrap_or(false)
+            || (self.client_id.is_some() && self.client_secret.is_some())
+    }
+
+    /// 返回请求阶段允许携带的 profileArn。
+    ///
+    /// Social 凭据可以携带；Builder/IdC 凭据必须省略。
+    pub fn profile_arn_for_request(&self) -> Option<&str> {
+        if self.is_aws_sso_oidc_credential() {
+            None
+        } else {
+            self.profile_arn.as_deref()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +350,7 @@ mod tests {
     fn test_to_json() {
         let creds = KiroCredentials {
             id: None,
+            name: None,
             access_token: Some("token".to_string()),
             refresh_token: None,
             profile_arn: None,
@@ -441,6 +469,7 @@ mod tests {
     fn test_region_field_serialization() {
         let creds = KiroCredentials {
             id: None,
+            name: None,
             access_token: None,
             refresh_token: Some("test".to_string()),
             profile_arn: None,
@@ -472,6 +501,7 @@ mod tests {
     fn test_region_field_none_not_serialized() {
         let creds = KiroCredentials {
             id: None,
+            name: None,
             access_token: None,
             refresh_token: Some("test".to_string()),
             profile_arn: None,
@@ -586,6 +616,7 @@ mod tests {
         // 测试序列化和反序列化的往返一致性
         let original = KiroCredentials {
             id: Some(42),
+            name: None,
             access_token: Some("token".to_string()),
             refresh_token: Some("refresh".to_string()),
             profile_arn: None,

@@ -5,13 +5,14 @@ mod common;
 mod http_client;
 mod kiro;
 mod model;
+mod openai;
 pub mod token;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use clap::Parser;
-use kiro::endpoint::{IdeEndpoint, KiroEndpoint};
+use kiro::endpoint::{CliEndpoint, IdeEndpoint, KiroEndpoint};
 use kiro::model::credentials::{CredentialsConfig, KiroCredentials};
 use kiro::provider::KiroProvider;
 use kiro::token_manager::MultiTokenManager;
@@ -101,6 +102,8 @@ async fn main() {
     {
         let ide = IdeEndpoint::new();
         endpoints.insert(ide.name().to_string(), Arc::new(ide));
+        let cli = CliEndpoint::new();
+        endpoints.insert(cli.name().to_string(), Arc::new(cli));
     }
 
     // 校验默认端点存在
@@ -202,6 +205,8 @@ async fn main() {
     tracing::info!("可用 API:");
     tracing::info!("  GET  /v1/models");
     tracing::info!("  POST /v1/messages");
+    tracing::info!("  POST /v1/chat/completions");
+    tracing::info!("  POST /v1/responses");
     tracing::info!("  POST /v1/messages/count_tokens");
     if admin_key_valid {
         tracing::info!("Admin API:");

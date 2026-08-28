@@ -31,7 +31,8 @@
 
 ## 功能特性
 
-- **Anthropic API 兼容**: 完整支持 Anthropic Claude API 格式
+- **Anthropic API 兼容**: 支持 Anthropic Claude API 格式
+- **OpenAI API 兼容**: 支持 Chat Completions 与 Responses 的常用文本、图片和函数工具调用
 - **流式响应**: 支持 SSE (Server-Sent Events) 流式输出
 - **Token 自动刷新**: 自动管理和刷新 OAuth Token
 - **多凭据支持**: 支持配置多个凭据，按优先级自动故障转移
@@ -41,7 +42,7 @@
 - **Thinking 模式**: 支持 Claude 的 extended thinking 功能
 - **工具调用**: 完整支持 function calling / tool use
 - **WebSearch**: 内置 WebSearch 工具转换逻辑
-- **多模型支持**: 支持 Sonnet、Opus、Haiku 系列模型
+- **多模型支持**: 支持 Sonnet、Opus、Haiku 系列模型，以及 GPT-5.6 Sol/Terra/Luna
 - **Admin 管理**: 可选的 Web 管理界面和 API，支持凭据管理、余额查询等
 - **多级 Region 配置**: 支持全局和凭据级别的 Auth Region / API Region 配置
 - **凭据级代理**: 支持为每个凭据单独配置 HTTP/SOCKS5 代理，优先级：凭据代理 > 全局代理 > 无代理
@@ -155,6 +156,19 @@ curl http://127.0.0.1:8990/v1/messages \
   }'
 ```
 
+也可以使用 OpenAI Chat Completions 接口：
+
+```bash
+curl http://127.0.0.1:8990/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-kiro-rs-qazWSXedcRFV123456" \
+  -d '{
+    "model": "gpt-5.6-terra",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "stream": true
+  }'
+```
+
 ### Docker
 
 也可以通过 Docker 启动：
@@ -191,7 +205,7 @@ docker-compose up
 | `adminApiKey` | string | - | Admin API 密钥，配置后启用凭据管理 API 和 Web 管理界面 |
 | `loadBalancingMode` | string | `priority` | 负载均衡模式：`priority`（按优先级）或 `balanced`（均衡分配） |
 | `extractThinking` | boolean | `true` | 非流式响应的 thinking 块提取。启用后 `<thinking>` 标签会被解析为独立的 `thinking` 内容块 |
-| `defaultEndpoint` | string | `ide` | 默认 Kiro 端点。凭据未显式指定 `endpoint` 时使用。当前支持：`ide` |
+| `defaultEndpoint` | string | `ide` | 默认 Kiro 端点。凭据未显式指定 `endpoint` 时使用。支持：`ide`、`cli` |
 
 完整配置示例：
 
@@ -231,6 +245,7 @@ docker-compose up
 | `id`           | number | 凭据唯一 ID（可选，仅用于 Admin API 管理；手写文件可不填）        |
 | `accessToken`  | string | OAuth 访问令牌（可选，可自动刷新）                        |
 | `refreshToken` | string | OAuth 刷新令牌                                  |
+| `kiroApiKey`   | string | Kiro API Key（`ksk_...`，使用 API Key 登录时填写）   |
 | `profileArn`   | string | AWS Profile ARN（可选，登录时返回）                   |
 | `expiresAt`    | string | Token 过期时间 (RFC3339)                        |
 | `authMethod`   | string | 认证方式：`social` 或 `idc`                       |
@@ -245,11 +260,12 @@ docker-compose up
 | `proxyUrl`     | string | 凭据级代理 URL（可选，特殊值 `direct` 表示不使用代理）       |
 | `proxyUsername`| string | 凭据级代理用户名（可选）                                |
 | `proxyPassword`| string | 凭据级代理密码（可选）                                 |
-| `endpoint`     | string | 凭据级端点名称（可选，未配置时使用 `config.defaultEndpoint`）|
+| `endpoint`     | string | 凭据级端点名称：`ide` 或 `cli`（可选，未配置时使用 `config.defaultEndpoint`）|
 
 说明：
 - IdC / Builder-ID / IAM 在本项目里属于同一种登录方式，配置时统一使用 `authMethod: "idc"`
 - 为兼容旧配置，`builder-id` / `iam` 仍可被识别，但会按 `idc` 处理
+- 使用 `kiroApiKey`（`ksk_...`）时请设置 `authMethod: "api_key"` 和 `endpoint: "cli"`；该凭据无需 `refreshToken`
 
 #### 单凭据格式（旧格式，向后兼容）
 
@@ -379,6 +395,10 @@ RUST_LOG=debug ./target/release/kiro-rs
 | `/v1/models` | GET | 获取可用模型列表 |
 | `/v1/messages` | POST | 创建消息（对话） |
 | `/v1/messages/count_tokens` | POST | 估算 Token 数量 |
+| `/v1/chat/completions` | POST | 创建消息（OpenAI Chat Completions 格式） |
+| `/v1/responses` | POST | 创建消息（OpenAI Responses 格式） |
+
+OpenAI 兼容层支持流式与非流式文本、函数工具调用/工具结果，以及 `data:` URL 形式的 Base64 图片。它不是 OpenAI API 的逐字段完整实现：远程图片 URL、音频、内置 Responses 工具、持久化 `store` 等能力目前不支持；部分上游无法表达的采样参数会被忽略。
 
 ### Claude Code 兼容端点 (/cc/v1)
 
@@ -435,8 +455,11 @@ RUST_LOG=debug ./target/release/kiro-rs
 
 ## 模型映射
 
-| Anthropic 模型 | Kiro 模型 |
-|----------------|-----------|
+| 客户端模型 | Kiro 上游模型 |
+|-----------|--------------|
+| `*gpt-5.6*sol*` / `gpt-5-6-sol` / `openai.gpt-5.6-sol` | `gpt-5.6-sol` |
+| `*gpt-5.6*terra*` / `gpt-5-6-terra` / `openai.gpt-5.6-terra` | `gpt-5.6-terra` |
+| `*gpt-5.6*luna*` / `gpt-5-6-luna` / `openai.gpt-5.6-luna` | `gpt-5.6-luna` |
 | `*sonnet-5*` | `claude-sonnet-5` |
 | `*sonnet*`（含 4.6/4-6） | `claude-sonnet-4.6` |
 | `*sonnet*`（含 4.5/4-5） | `claude-sonnet-4.5` |
@@ -446,6 +469,8 @@ RUST_LOG=debug ./target/release/kiro-rs
 | `*opus*`（含 4.6/4-6） | `claude-opus-4.6` |
 | `*opus*`（含 4.5/4-5） | `claude-opus-4.5` |
 | `*haiku*` | `claude-haiku-4.5` |
+
+GPT-5.6 系列（Sol / Terra / Luna）于 2026-07-13 在 Kiro 上线，状态为 Experimental，上下文窗口 272K，仅 `us-east-1` / `eu-central-1` 可用。上游使用 hidden chain-of-thought，**不提供** Claude 风格的 `-thinking` 后缀或 effort 级别。
 
 Sonnet 5 的 thinking 行为与已知限制见 [docs/claude-sonnet-5.md](docs/claude-sonnet-5.md)。
 

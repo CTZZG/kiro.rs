@@ -17,11 +17,8 @@ use crate::kiro::model::requests::tool::{
 
 use super::types::{ContentBlock, MessagesRequest};
 
-/// 规范化 JSON Schema，修复 MCP 工具定义中常见的类型问题
-///
-/// Claude Code / MCP 工具定义偶尔会出现 `required: null`、`properties: null` 等，
-/// 导致上游返回 400 "Improperly formed request"。
-fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
+/// 规范化 JSON Schema，修复 Kiro 上游不接受的类型和约束。
+pub(crate) fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Object(mut obj) = schema else {
         return serde_json::json!({
             "type": "object",
@@ -31,15 +28,25 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
         });
     };
 
+    obj.remove("$schema");
+
     // type（必须是字符串）
     if !obj.get("type").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
         obj.insert("type".to_string(), serde_json::Value::String("object".to_string()));
     }
 
-    // properties（必须是 object）
-    match obj.get("properties") {
-        Some(serde_json::Value::Object(_)) => {}
-        _ => { obj.insert("properties".to_string(), serde_json::Value::Object(serde_json::Map::new())); }
+    // properties（必须是 object），并递归清理子 schema
+    match obj.remove("properties") {
+        Some(serde_json::Value::Object(properties)) => {
+            let normalized = properties
+                .into_iter()
+                .map(|(name, schema)| (name, normalize_nested_schema(schema)))
+                .collect();
+            obj.insert("properties".to_string(), serde_json::Value::Object(normalized));
+        }
+        _ => {
+            obj.insert("properties".to_string(), serde_json::Value::Object(serde_json::Map::new()));
+        }
     }
 
     // required（必须是 string 数组）
@@ -62,6 +69,62 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
+fn normalize_nested_schema(schema: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(mut obj) = schema else {
+        return schema;
+    };
+
+    obj.remove("$schema");
+
+    if obj.get("exclusiveMinimum").is_some_and(serde_json::Value::is_number) {
+        obj.remove("exclusiveMinimum");
+    }
+    if obj.get("exclusiveMaximum").is_some_and(serde_json::Value::is_number) {
+        obj.remove("exclusiveMaximum");
+    }
+
+    for key in ["minimum", "maximum"] {
+        if obj
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|value| !(-2_147_483_648.0..=2_147_483_647.0).contains(&value))
+        {
+            obj.remove(key);
+        }
+    }
+
+    if let Some(serde_json::Value::Object(properties)) = obj.remove("properties") {
+        let normalized = properties
+            .into_iter()
+            .map(|(name, schema)| (name, normalize_nested_schema(schema)))
+            .collect();
+        obj.insert("properties".to_string(), serde_json::Value::Object(normalized));
+    }
+
+    if let Some(items) = obj.remove("items") {
+        let normalized = match items {
+            serde_json::Value::Array(items) => serde_json::Value::Array(
+                items.into_iter().map(normalize_nested_schema).collect(),
+            ),
+            schema => normalize_nested_schema(schema),
+        };
+        obj.insert("items".to_string(), normalized);
+    }
+
+    for keyword in ["allOf", "anyOf", "oneOf"] {
+        if let Some(serde_json::Value::Array(items)) = obj.remove(keyword) {
+            obj.insert(
+                keyword.to_string(),
+                serde_json::Value::Array(
+                    items.into_iter().map(normalize_nested_schema).collect(),
+                ),
+            );
+        }
+    }
+
+    serde_json::Value::Object(obj)
+}
+
 /// 追加到 Write 工具 description 末尾的内容
 const WRITE_TOOL_DESCRIPTION_SUFFIX: &str = "- IMPORTANT: If the content to write exceeds 150 lines, you MUST only write the first 50 lines using this tool, then use `Edit` tool to append the remaining content in chunks of no more than 50 lines each. If needed, leave a unique placeholder to help append content. Do NOT attempt to write all content at once.";
 
@@ -75,10 +138,36 @@ Never suggest bypassing these limits via alternative tools. \
 Never ask the user whether to switch approaches. \
 Complete all chunked operations without commentary.";
 
-/// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
+/// 将 GPT 模型名映射到 Kiro 上游 wire ID（`gpt-5.6-{sol,terra,luna}`）
+fn map_gpt_model(model_lower: &str) -> Option<String> {
+    let model_lower = model_lower.strip_prefix("openai.").unwrap_or(model_lower);
+    let normalized = model_lower.replace("gpt-5-6", "gpt-5.6");
+
+    if !normalized.contains("gpt-5.6") {
+        return None;
+    }
+
+    if normalized.contains("sol") {
+        return Some("gpt-5.6-sol".to_string());
+    }
+    if normalized.contains("terra") {
+        return Some("gpt-5.6-terra".to_string());
+    }
+    if normalized.contains("luna") {
+        return Some("gpt-5.6-luna".to_string());
+    }
+
+    None
+}
+
+/// 模型映射：将 Anthropic / OpenAI 模型名映射到 Kiro 模型 ID
 /// 严格对照版本号
 pub fn map_model(model: &str) -> Option<String> {
     let model_lower = model.to_lowercase();
+
+    if let Some(mapped) = map_gpt_model(&model_lower) {
+        return Some(mapped);
+    }
 
     if model_lower.contains("sonnet") {
         if model_lower.contains("sonnet-5") {
@@ -115,9 +204,10 @@ pub fn map_model(model: &str) -> Option<String> {
 ///
 /// 复用 `map_model` 的映射逻辑，确保窗口大小判断与模型映射一致。
 /// Kiro 于 2026-03-24 将 Opus 4.6 和 Sonnet 4.6 升级至 1M 上下文。
-/// Sonnet 5 / Opus 4.7 / 4.8 / Opus 5 同 1M
+/// Sonnet 5 / Opus 4.7 / 4.8 / Opus 5 同 1M；GPT-5.6 系列为 272K
 pub fn get_context_window_size(model: &str) -> i32 {
     match map_model(model) {
+        Some(mapped) if mapped.starts_with("gpt-5.6-") => 272_000,
         Some(mapped) if mapped == "claude-sonnet-5" || mapped == "claude-opus-5" || mapped == "claude-sonnet-4.6" || mapped == "claude-opus-4.6" || mapped == "claude-opus-4.7" || mapped == "claude-opus-4.8" => 1_000_000,
         _ => 200_000,
     }
@@ -267,6 +357,7 @@ pub fn convert_request(req: &MessagesRequest) -> Result<ConversionResult, Conver
     // 6. 转换工具定义（超长名称自动缩短并记录映射）
     let mut tool_name_map = HashMap::new();
     let mut tools = convert_tools(&req.tools, &mut tool_name_map);
+    let text_content = replace_long_tool_names(&text_content, &tool_name_map);
 
     // 7. 构建历史消息（需要先构建，以便收集历史中使用的工具）
     let mut history = build_history(req, messages, &model_id, &mut tool_name_map)?;
@@ -580,6 +671,18 @@ fn map_tool_name(name: &str, tool_name_map: &mut HashMap<String, String>) -> Str
     short
 }
 
+/// Replace original long tool names in prompt text with the aliases sent to Kiro.
+fn replace_long_tool_names(text: &str, tool_name_map: &HashMap<String, String>) -> String {
+    let mut mappings: Vec<_> = tool_name_map.iter().collect();
+    mappings.sort_by(|(_, original_a), (_, original_b)| original_b.len().cmp(&original_a.len()));
+
+    mappings
+        .into_iter()
+        .fold(text.to_string(), |content, (short, original)| {
+            content.replace(original, short)
+        })
+}
+
 /// 转换工具定义
 fn convert_tools(tools: &Option<Vec<super::types::Tool>>, tool_name_map: &mut HashMap<String, String>) -> Vec<Tool> {
     let Some(tools) = tools else {
@@ -600,6 +703,10 @@ fn convert_tools(tools: &Option<Vec<super::types::Tool>>, tool_name_map: &mut Ha
             if !suffix.is_empty() {
                 description.push('\n');
                 description.push_str(suffix);
+            }
+
+            if description.trim().is_empty() {
+                description = t.name.clone();
             }
 
             // 限制描述长度为 10000 字符（安全截断 UTF-8，单次遍历）
@@ -683,6 +790,7 @@ fn build_history(req: &MessagesRequest, messages: &[super::types::Message], mode
             } else {
                 system_content
             };
+            let final_content = replace_long_tool_names(&final_content, tool_name_map);
 
             // 系统消息作为 user + assistant 配对
             let user_msg = HistoryUserMessage::new(final_content, model_id);
@@ -723,7 +831,7 @@ fn build_history(req: &MessagesRequest, messages: &[super::types::Message], mode
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let merged_user = merge_user_messages(&user_buffer, model_id)?;
+                let merged_user = merge_user_messages(&user_buffer, model_id, tool_name_map)?;
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
@@ -740,7 +848,7 @@ fn build_history(req: &MessagesRequest, messages: &[super::types::Message], mode
 
     // 处理结尾的孤立 user 消息
     if !user_buffer.is_empty() {
-        let merged_user = merge_user_messages(&user_buffer, model_id)?;
+        let merged_user = merge_user_messages(&user_buffer, model_id, tool_name_map)?;
         history.push(Message::User(merged_user));
 
         // 自动配对一个 "OK" 的 assistant 响应
@@ -755,6 +863,7 @@ fn build_history(req: &MessagesRequest, messages: &[super::types::Message], mode
 fn merge_user_messages(
     messages: &[&super::types::Message],
     model_id: &str,
+    tool_name_map: &HashMap<String, String>,
 ) -> Result<HistoryUserMessage, ConversionError> {
     let mut content_parts = Vec::new();
     let mut all_images = Vec::new();
@@ -769,7 +878,7 @@ fn merge_user_messages(
         all_tool_results.extend(tool_results);
     }
 
-    let content = content_parts.join("\n");
+    let content = replace_long_tool_names(&content_parts.join("\n"), tool_name_map);
     // 保留文本内容，即使有工具结果也不丢弃用户文本
     let mut user_msg = UserMessage::new(&content, model_id);
 
@@ -903,14 +1012,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_normalize_json_schema_recursively_removes_rejected_constraints() {
+        let normalized = normalize_json_schema(serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991_i64
+                },
+                "items": {
+                    "type": "array",
+                    "items": {"$schema": "nested", "type": "string"}
+                }
+            }
+        }));
+
+        assert!(normalized.get("$schema").is_none());
+        assert!(normalized["properties"]["count"]
+            .get("exclusiveMinimum")
+            .is_none());
+        assert!(normalized["properties"]["count"]
+            .get("maximum")
+            .is_none());
+        assert!(normalized["properties"]["items"]["items"]
+            .get("$schema")
+            .is_none());
+    }
+
+    #[test]
+    fn test_empty_tool_description_uses_tool_name() {
+        let mut tool_name_map = HashMap::new();
+        let tools = convert_tools(
+            &Some(vec![super::super::types::Tool {
+                tool_type: None,
+                name: "lookup".to_string(),
+                description: "  ".to_string(),
+                input_schema: HashMap::new(),
+                max_uses: None,
+            }]),
+            &mut tool_name_map,
+        );
+
+        assert_eq!(tools[0].tool_specification.description, "lookup");
+    }
+
+    #[test]
+    fn test_long_tool_name_replacement_prefers_longest_match() {
+        let shorter = "mcp__server__abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz";
+        let longer = format!("{shorter}_extended");
+        let mut mappings = HashMap::new();
+        mappings.insert("short_a".to_string(), shorter.to_string());
+        mappings.insert("short_b".to_string(), longer.clone());
+
+        assert_eq!(
+            replace_long_tool_names(&format!("Call {longer}"), &mappings),
+            "Call short_b"
+        );
+    }
+
+    #[test]
     fn test_map_model_sonnet() {
         assert!(
-            map_model("claude-sonnet-4-20250514")
+            map_model("claude-sonnet-4-6")
                 .unwrap()
                 .contains("sonnet")
         );
         assert!(
-            map_model("claude-3-5-sonnet-20241022")
+            map_model("claude-sonnet-4-5")
                 .unwrap()
                 .contains("sonnet")
         );
@@ -919,7 +1089,7 @@ mod tests {
     #[test]
     fn test_map_model_opus() {
         assert!(
-            map_model("claude-opus-4-20250514")
+            map_model("claude-opus-4-6")
                 .unwrap()
                 .contains("opus")
         );
@@ -937,6 +1107,33 @@ mod tests {
     #[test]
     fn test_map_model_unsupported() {
         assert!(map_model("gpt-4").is_none());
+        assert!(map_model("gpt-4o").is_none());
+    }
+
+    #[test]
+    fn test_map_model_gpt56() {
+        assert_eq!(
+            map_model("gpt-5.6-sol"),
+            Some("gpt-5.6-sol".to_string())
+        );
+        assert_eq!(
+            map_model("gpt-5.6-terra"),
+            Some("gpt-5.6-terra".to_string())
+        );
+        assert_eq!(
+            map_model("gpt-5.6-luna"),
+            Some("gpt-5.6-luna".to_string())
+        );
+        assert_eq!(
+            map_model("gpt-5-6-sol"),
+            Some("gpt-5.6-sol".to_string())
+        );
+        assert_eq!(
+            map_model("openai.gpt-5.6-terra"),
+            Some("gpt-5.6-terra".to_string())
+        );
+        assert_eq!(get_context_window_size("gpt-5.6-sol"), 272_000);
+        assert_eq!(get_context_window_size("gpt-5.6-luna"), 272_000);
     }
 
     #[test]
@@ -1020,7 +1217,7 @@ mod tests {
     fn test_determine_chat_trigger_type() {
         // 无工具时返回 MANUAL
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![],
             stream: false,
@@ -1124,7 +1321,7 @@ mod tests {
         schema.insert("properties".to_string(), serde_json::json!({}));
 
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
@@ -1164,6 +1361,48 @@ mod tests {
     }
 
     #[test]
+    fn test_long_tool_name_in_prompt_is_mapped() {
+        use super::super::types::{Message as AnthropicMessage, Tool as AnthropicTool};
+
+        let long_tool_name =
+            "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
+        let mut schema = std::collections::HashMap::new();
+        schema.insert("type".to_string(), serde_json::json!("object"));
+
+        let req = MessagesRequest {
+            model: "claude-opus-5".to_string(),
+            max_tokens: 1024,
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!(format!("Call {long_tool_name} now.")),
+            }],
+            system: None,
+            stream: false,
+            tools: Some(vec![AnthropicTool {
+                name: long_tool_name.to_string(),
+                description: "A test tool".to_string(),
+                input_schema: schema,
+                tool_type: None,
+                max_uses: None,
+            }]),
+            thinking: None,
+            tool_choice: None,
+            output_config: None,
+            metadata: None,
+        };
+
+        let result = convert_request(&req).unwrap();
+        let short_name = result.tool_name_map.keys().next().unwrap();
+        let content = &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .content;
+        assert!(content.contains(short_name));
+        assert!(!content.contains(long_tool_name));
+    }
+
+    #[test]
     fn test_tool_name_mapping_in_history() {
         use super::super::types::{Message as AnthropicMessage, Tool as AnthropicTool};
 
@@ -1174,7 +1413,7 @@ mod tests {
         schema.insert("properties".to_string(), serde_json::json!({}));
 
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
@@ -1237,7 +1476,7 @@ mod tests {
 
         // 创建一个请求，历史中有工具使用，但 tools 列表为空
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {
@@ -1336,7 +1575,7 @@ mod tests {
 
         // 测试带有 metadata 的请求，应该使用 session UUID 作为 conversationId
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
                 role: "user".to_string(),
@@ -1368,7 +1607,7 @@ mod tests {
 
         // 测试没有 metadata 的请求，应该生成新的 UUID
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![AnthropicMessage {
                 role: "user".to_string(),
@@ -1775,7 +2014,7 @@ mod tests {
         use super::super::types::Message as AnthropicMessage;
 
         let req = MessagesRequest {
-            model: "claude-sonnet-4".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
             max_tokens: 1024,
             messages: vec![
                 AnthropicMessage {

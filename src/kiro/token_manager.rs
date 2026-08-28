@@ -320,6 +320,23 @@ async fn refresh_idc_token(
 }
 
 /// 获取使用额度信息
+fn build_usage_limits_url(credentials: &KiroCredentials, config: &Config) -> String {
+    let host = format!(
+        "q.{}.amazonaws.com",
+        credentials.effective_api_region(config)
+    );
+    let mut url = format!(
+        "https://{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
+        host
+    );
+
+    if let Some(profile_arn) = credentials.profile_arn_for_request() {
+        url.push_str(&format!("&profileArn={}", urlencoding::encode(profile_arn)));
+    }
+
+    url
+}
+
 pub(crate) async fn get_usage_limits(
     credentials: &KiroCredentials,
     config: &Config,
@@ -337,15 +354,7 @@ pub(crate) async fn get_usage_limits(
     let node_version = &config.node_version;
 
     // 构建 URL
-    let mut url = format!(
-        "https://{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
-        host
-    );
-
-    // profileArn 是可选的
-    if let Some(profile_arn) = &credentials.profile_arn {
-        url.push_str(&format!("&profileArn={}", urlencoding::encode(profile_arn)));
-    }
+    let url = build_usage_limits_url(credentials, config);
 
     // 构建 User-Agent headers
     let user_agent = format!(
@@ -450,6 +459,9 @@ struct StatsEntry {
 pub struct CredentialEntrySnapshot {
     /// 凭据唯一 ID
     pub id: u64,
+    /// 凭据自定义名称
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// 优先级
     pub priority: u32,
     /// 是否被禁用
@@ -518,8 +530,8 @@ pub struct MultiTokenManager {
     refresh_lock: TokioMutex<()>,
     /// 凭据文件路径（用于回写）
     credentials_path: Option<PathBuf>,
-    /// 是否为多凭据格式（数组格式才回写）
-    is_multiple_format: bool,
+    /// 当前是否使用多凭据数组格式；通过 Web 添加凭据后会自动升级。
+    is_multiple_format: AtomicBool,
     /// 负载均衡模式（运行时可修改）
     load_balancing_mode: Mutex<String>,
     /// 最近一次统计持久化时间（用于 debounce）
@@ -651,7 +663,7 @@ impl MultiTokenManager {
             current_id: Mutex::new(initial_id),
             refresh_lock: TokioMutex::new(()),
             credentials_path,
-            is_multiple_format,
+            is_multiple_format: AtomicBool::new(is_multiple_format),
             load_balancing_mode: Mutex::new(load_balancing_mode),
             last_stats_save_at: Mutex::new(None),
             stats_dirty: AtomicBool::new(false),
@@ -970,21 +982,14 @@ impl MultiTokenManager {
 
     /// 将凭据列表回写到源文件
     ///
-    /// 仅在以下条件满足时回写：
-    /// - 源文件是多凭据格式（数组）
-    /// - credentials_path 已设置
+    /// 保留原单凭据对象格式；一旦通过 Web 添加多凭据，则升级为数组格式。
     ///
     /// # Returns
     /// - `Ok(true)` - 成功写入文件
-    /// - `Ok(false)` - 跳过写入（非多凭据格式或无路径配置）
+    /// - `Ok(false)` - 跳过写入（无路径配置）
     /// - `Err(_)` - 写入失败
     fn persist_credentials(&self) -> anyhow::Result<bool> {
         use anyhow::Context;
-
-        // 仅多凭据格式才回写
-        if !self.is_multiple_format {
-            return Ok(false);
-        }
 
         let path = match &self.credentials_path {
             Some(p) => p,
@@ -1006,8 +1011,13 @@ impl MultiTokenManager {
                 .collect()
         };
 
-        // 序列化为 pretty JSON
-        let json = serde_json::to_string_pretty(&credentials).context("序列化凭据失败")?;
+        // 单凭据旧格式继续写对象，避免启动时无故改写用户配置。
+        let json = if self.is_multiple_format.load(Ordering::Relaxed) || credentials.len() != 1 {
+            serde_json::to_string_pretty(&credentials)
+        } else {
+            serde_json::to_string_pretty(&credentials[0])
+        }
+        .context("序列化凭据失败")?;
 
         // 写入文件（在 Tokio runtime 内使用 block_in_place 避免阻塞 worker）
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1404,6 +1414,7 @@ impl MultiTokenManager {
                 .iter()
                 .map(|e| CredentialEntrySnapshot {
                     id: e.id,
+                    name: e.credentials.name.clone(),
                     priority: e.credentials.priority,
                     disabled: e.disabled,
                     failure_count: e.failure_count,
@@ -1501,6 +1512,20 @@ impl MultiTokenManager {
         // 立即按新优先级重新选择当前凭据（无论持久化是否成功）
         self.select_highest_priority();
         // 持久化更改
+        self.persist_credentials()?;
+        Ok(())
+    }
+
+    /// 设置凭据名称（Admin API）
+    pub fn set_name(&self, id: u64, name: Option<String>) -> anyhow::Result<()> {
+        {
+            let mut entries = self.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            entry.credentials.name = name;
+        }
         self.persist_credentials()?;
         Ok(())
     }
@@ -1760,7 +1785,8 @@ impl MultiTokenManager {
             });
         }
 
-        // 6. 持久化
+        // 6. Web 管理会把配置升级为可容纳多凭据的数组格式。
+        self.is_multiple_format.store(true, Ordering::Relaxed);
         self.persist_credentials()?;
 
         tracing::info!("成功添加凭据 #{}", new_id);
@@ -2570,6 +2596,41 @@ mod tests {
     }
 
     #[test]
+    fn test_usage_limits_url_includes_profile_arn_for_social() {
+        let mut config = Config::default();
+        config.region = "us-east-1".to_string();
+
+        let credentials = KiroCredentials {
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:123:profile/ABC".to_string()),
+            ..Default::default()
+        };
+
+        let url = build_usage_limits_url(&credentials, &config);
+        assert!(url.contains("q.us-east-1.amazonaws.com/getUsageLimits"));
+        assert!(
+            url.contains("profileArn=arn%3Aaws%3Acodewhisperer%3Aus-east-1%3A123%3Aprofile%2FABC")
+        );
+    }
+
+    #[test]
+    fn test_usage_limits_url_omits_profile_arn_for_idc() {
+        let mut config = Config::default();
+        config.region = "us-east-1".to_string();
+
+        let credentials = KiroCredentials {
+            auth_method: Some("idc".to_string()),
+            client_id: Some("client-id".to_string()),
+            client_secret: Some("client-secret".to_string()),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:123:profile/ABC".to_string()),
+            ..Default::default()
+        };
+
+        let url = build_usage_limits_url(&credentials, &config);
+        assert!(url.contains("q.us-east-1.amazonaws.com/getUsageLimits"));
+        assert!(!url.contains("profileArn="));
+    }
+
+    #[test]
     fn test_credential_region_empty_string_treated_as_set() {
         // 空字符串 auth_region 被视为已设置（虽然不推荐，但行为应一致）
         let mut config = Config::default();
@@ -2595,5 +2656,64 @@ mod tests {
 
         assert_eq!(credentials.effective_auth_region(&config), "auth-only");
         assert_eq!(credentials.effective_api_region(&config), "api-only");
+    }
+
+    #[test]
+    fn test_single_format_persists_runtime_updates_as_object() {
+        let path = std::env::temp_dir().join(format!("kiro-rs-single-{}.json", uuid::Uuid::new_v4()));
+        let credential = KiroCredentials {
+            id: Some(1),
+            name: Some("before".to_string()),
+            kiro_api_key: Some("ksk_test_single".to_string()),
+            auth_method: Some("api_key".to_string()),
+            machine_id: Some("test-machine".to_string()),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_string(&credential).unwrap()).unwrap();
+
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![credential],
+            None,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+        manager.set_name(1, Some("after".to_string())).unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.is_object());
+        assert_eq!(value["name"], "after");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_add_credential_upgrades_single_format_to_array() {
+        let path = std::env::temp_dir().join(format!("kiro-rs-multiple-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "{}").unwrap();
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![],
+            None,
+            Some(path.clone()),
+            false,
+        )
+        .unwrap();
+
+        manager
+            .add_credential(KiroCredentials {
+                kiro_api_key: Some("ksk_test_upgrade".to_string()),
+                auth_method: Some("api_key".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.is_array());
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 }

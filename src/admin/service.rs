@@ -69,6 +69,7 @@ impl AdminService {
             .into_iter()
             .map(|entry| CredentialStatusItem {
                 id: entry.id,
+                name: entry.name.clone(),
                 priority: entry.priority,
                 disabled: entry.disabled,
                 failure_count: entry.failure_count,
@@ -122,6 +123,14 @@ impl AdminService {
     pub fn set_priority(&self, id: u64, priority: u32) -> Result<(), AdminServiceError> {
         self.token_manager
             .set_priority(id, priority)
+            .map_err(|e| self.classify_error(e, id))
+    }
+
+    /// 设置凭据名称
+    pub fn set_name(&self, id: u64, name: Option<String>) -> Result<(), AdminServiceError> {
+        let name = Self::normalize_credential_name(name.as_deref())?;
+        self.token_manager
+            .set_name(id, name)
             .map_err(|e| self.classify_error(e, id))
     }
 
@@ -198,6 +207,8 @@ impl AdminService {
         &self,
         req: AddCredentialRequest,
     ) -> Result<AddCredentialResponse, AdminServiceError> {
+        let credential_name = Self::normalize_credential_name(req.name.as_deref())?;
+
         // 校验端点名：未指定则默认合法，指定则必须已注册
         if let Some(ref name) = req.endpoint {
             if !self.known_endpoints.contains(name) {
@@ -215,6 +226,7 @@ impl AdminService {
         let email = req.email.clone();
         let new_cred = KiroCredentials {
             id: None,
+            name: credential_name,
             access_token: None,
             refresh_token: req.refresh_token,
             profile_arn: None,
@@ -255,6 +267,18 @@ impl AdminService {
             credential_id,
             email,
         })
+    }
+
+    fn normalize_credential_name(name: Option<&str>) -> Result<Option<String>, AdminServiceError> {
+        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+            return Ok(None);
+        };
+        if name.chars().count() > 128 {
+            return Err(AdminServiceError::InvalidCredential(
+                "凭据名称不能超过 128 个字符".to_string(),
+            ));
+        }
+        Ok(Some(name.to_string()))
     }
 
     /// 删除凭据
