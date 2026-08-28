@@ -46,6 +46,25 @@ impl std::fmt::Display for ConversionError {
 
 impl std::error::Error for ConversionError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseToolKind {
+    Function,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseToolRoute {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub kind: ResponseToolKind,
+}
+
+#[derive(Debug)]
+pub struct ResponsesConversionResult {
+    pub request: MessagesRequest,
+    pub tool_routes: HashMap<String, ResponseToolRoute>,
+}
+
 /// 转换 OpenAI Chat Completions 请求
 pub fn convert_chat_request(
     req: &ChatCompletionsRequest,
@@ -98,9 +117,16 @@ pub fn convert_chat_request(
 }
 
 /// 转换 Responses 请求
+#[cfg(test)]
 pub fn convert_responses_request(
     req: &ResponsesRequest,
 ) -> Result<MessagesRequest, ConversionError> {
+    Ok(convert_responses_request_with_routes(req)?.request)
+}
+
+pub fn convert_responses_request_with_routes(
+    req: &ResponsesRequest,
+) -> Result<ResponsesConversionResult, ConversionError> {
     let mut system_messages = Vec::new();
     if let Some(instructions) = &req.instructions {
         if !instructions.is_empty() {
@@ -123,19 +149,32 @@ pub fn convert_responses_request(
         return Err(ConversionError::EmptyMessages);
     }
 
-    Ok(MessagesRequest {
-        model: req.model.clone(),
-        max_tokens: req.max_output_tokens.unwrap_or(4096),
-        messages,
-        stream: req.stream,
-        system: (!system_messages.is_empty()).then_some(system_messages),
-        tools: convert_response_tools(req.tools.as_ref())?,
-        tool_choice: req.tool_choice.clone(),
-        thinking: None,
-        output_config: None,
-        metadata: req.user.as_ref().map(|user| Metadata {
-            user_id: Some(user.clone()),
-        }),
+    let mut tool_definitions = req.tools.clone().unwrap_or_default();
+    if let Some(ResponseInput::Items(items)) = req.input.as_ref() {
+        for item in items {
+            if item.item_type.as_deref() == Some("additional_tools") {
+                tool_definitions.extend(item.tools.clone().unwrap_or_default());
+            }
+        }
+    }
+    let (tools, tool_routes) = convert_response_tools(&tool_definitions)?;
+
+    Ok(ResponsesConversionResult {
+        request: MessagesRequest {
+            model: req.model.clone(),
+            max_tokens: req.max_output_tokens.unwrap_or(4096),
+            messages,
+            stream: req.stream,
+            system: (!system_messages.is_empty()).then_some(system_messages),
+            tools,
+            tool_choice: req.tool_choice.clone(),
+            thinking: None,
+            output_config: None,
+            metadata: req.user.as_ref().map(|user| Metadata {
+                user_id: Some(user.clone()),
+            }),
+        },
+        tool_routes,
     })
 }
 
@@ -308,14 +347,24 @@ fn convert_responses_items(
 
     for item in items {
         match item.item_type.as_deref() {
-            Some("function_call_output") => messages.push(AnthropicMessage {
-                role: "user".to_string(),
-                content: convert_function_call_output(item)?,
-            }),
+            Some("function_call_output") | Some("custom_tool_call_output") => {
+                messages.push(AnthropicMessage {
+                    role: "user".to_string(),
+                    content: convert_function_call_output(item)?,
+                })
+            }
             Some("function_call") => messages.push(AnthropicMessage {
                 role: "assistant".to_string(),
                 content: convert_function_call_item(item)?,
             }),
+            Some("custom_tool_call") => messages.push(AnthropicMessage {
+                role: "assistant".to_string(),
+                content: convert_custom_tool_call_item(item)?,
+            }),
+            Some("additional_tools")
+            | Some("reasoning")
+            | Some("compaction")
+            | Some("context_compaction") => {}
             Some("message") | None => {
                 let role = item
                     .role
@@ -408,13 +457,36 @@ fn convert_function_call_item(
         ConversionError::UnsupportedContentPart("function_call missing name".to_string())
     })?;
     let arguments = parse_tool_arguments(item.arguments.as_deref().unwrap_or(""))?;
+    let internal_name = flattened_tool_name(item.namespace.as_deref(), name);
 
     Ok(json!([
         {
             "type": "tool_use",
             "id": call_id,
-            "name": name,
+            "name": internal_name,
             "input": arguments
+        }
+    ]))
+}
+
+fn convert_custom_tool_call_item(
+    item: &ResponseInputItem,
+) -> Result<serde_json::Value, ConversionError> {
+    let call_id = item
+        .call_id
+        .as_ref()
+        .ok_or(ConversionError::MissingToolCallId)?;
+    let name = item.name.as_ref().ok_or_else(|| {
+        ConversionError::UnsupportedContentPart("custom_tool_call missing name".to_string())
+    })?;
+    let internal_name = flattened_tool_name(item.namespace.as_deref(), name);
+
+    Ok(json!([
+        {
+            "type": "tool_use",
+            "id": call_id,
+            "name": internal_name,
+            "input": {"input": item.input.clone().unwrap_or_default()}
         }
     ]))
 }
@@ -560,28 +632,135 @@ fn convert_chat_tools(
 }
 
 fn convert_response_tools(
-    tools: Option<&Vec<ResponseToolDefinition>>,
-) -> Result<Option<Vec<AnthropicTool>>, ConversionError> {
-    let Some(tools) = tools else {
-        return Ok(None);
-    };
-
+    tools: &[ResponseToolDefinition],
+) -> Result<
+    (
+        Option<Vec<AnthropicTool>>,
+        HashMap<String, ResponseToolRoute>,
+    ),
+    ConversionError,
+> {
     let mut anthropic_tools = Vec::new();
+    let mut tool_routes = HashMap::new();
     for tool in tools {
-        if tool.tool_type != "function" {
-            return Err(ConversionError::UnsupportedToolType(tool.tool_type.clone()));
-        }
-
-        anthropic_tools.push(AnthropicTool {
-            tool_type: None,
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            input_schema: schema_to_hashmap(&tool.parameters),
-            max_uses: None,
-        });
+        convert_response_tool(tool, None, &mut anthropic_tools, &mut tool_routes)?;
     }
 
-    Ok(Some(anthropic_tools))
+    Ok((
+        (!anthropic_tools.is_empty()).then_some(anthropic_tools),
+        tool_routes,
+    ))
+}
+
+fn convert_response_tool(
+    tool: &ResponseToolDefinition,
+    namespace: Option<&str>,
+    anthropic_tools: &mut Vec<AnthropicTool>,
+    tool_routes: &mut HashMap<String, ResponseToolRoute>,
+) -> Result<(), ConversionError> {
+    match tool.tool_type.as_str() {
+        "function" => push_response_tool(
+            tool,
+            namespace,
+            ResponseToolKind::Function,
+            tool.description.clone(),
+            tool.parameters.clone(),
+            anthropic_tools,
+            tool_routes,
+        ),
+        "custom" => {
+            let format = tool
+                .format
+                .as_ref()
+                .and_then(|value| serde_json::to_string(value).ok())
+                .unwrap_or_else(|| "freeform text".to_string());
+            let description = format!(
+                "{}\n\nProvide the freeform tool input in the `input` string field. Format: {}",
+                tool.description, format
+            );
+            push_response_tool(
+                tool,
+                namespace,
+                ResponseToolKind::Custom,
+                description,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "input": {
+                            "type": "string",
+                            "description": "Freeform input for this tool"
+                        }
+                    },
+                    "required": ["input"],
+                    "additionalProperties": false
+                }),
+                anthropic_tools,
+                tool_routes,
+            )
+        }
+        "namespace" => {
+            if tool.name.is_empty() {
+                return Err(ConversionError::UnsupportedToolType(
+                    "namespace missing name".to_string(),
+                ));
+            }
+            for nested in tool.tools.as_deref().unwrap_or_default() {
+                convert_response_tool(nested, Some(&tool.name), anthropic_tools, tool_routes)?;
+            }
+            Ok(())
+        }
+        // Hosted tools have no client-side Anthropic equivalent. Ignoring them keeps
+        // the client-executed Codex tools usable instead of rejecting the whole turn.
+        "tool_search" | "web_search" => {
+            tracing::debug!(tool_type = %tool.tool_type, "Skipping unsupported hosted Responses tool");
+            Ok(())
+        }
+        other => Err(ConversionError::UnsupportedToolType(other.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_response_tool(
+    tool: &ResponseToolDefinition,
+    namespace: Option<&str>,
+    kind: ResponseToolKind,
+    description: String,
+    parameters: serde_json::Value,
+    anthropic_tools: &mut Vec<AnthropicTool>,
+    tool_routes: &mut HashMap<String, ResponseToolRoute>,
+) -> Result<(), ConversionError> {
+    if tool.name.is_empty() {
+        return Err(ConversionError::UnsupportedToolType(format!(
+            "{} missing name",
+            tool.tool_type
+        )));
+    }
+
+    let wire_namespace = namespace.filter(|value| *value != "functions");
+    let internal_name = flattened_tool_name(wire_namespace, &tool.name);
+    anthropic_tools.push(AnthropicTool {
+        tool_type: None,
+        name: internal_name.clone(),
+        description,
+        input_schema: schema_to_hashmap(&parameters),
+        max_uses: None,
+    });
+    tool_routes.insert(
+        internal_name,
+        ResponseToolRoute {
+            name: tool.name.clone(),
+            namespace: wire_namespace.map(str::to_string),
+            kind,
+        },
+    );
+    Ok(())
+}
+
+fn flattened_tool_name(namespace: Option<&str>, name: &str) -> String {
+    match namespace.filter(|value| *value != "functions") {
+        Some(namespace) => format!("{namespace}__{name}"),
+        None => name.to_string(),
+    }
 }
 
 fn schema_to_hashmap(schema: &serde_json::Value) -> HashMap<String, serde_json::Value> {
@@ -752,6 +931,9 @@ mod tests {
                     output: None,
                     name: None,
                     arguments: None,
+                    input: None,
+                    namespace: None,
+                    tools: None,
                 },
                 ResponseInputItem {
                     item_type: Some("function_call".to_string()),
@@ -761,6 +943,9 @@ mod tests {
                     output: None,
                     name: Some("read_file".to_string()),
                     arguments: Some("{\"path\":\"/tmp/a.txt\"}".to_string()),
+                    input: None,
+                    namespace: None,
+                    tools: None,
                 },
                 ResponseInputItem {
                     item_type: Some("function_call_output".to_string()),
@@ -770,6 +955,9 @@ mod tests {
                     output: Some(ResponseOutputContent::Text("hello".to_string())),
                     name: None,
                     arguments: None,
+                    input: None,
+                    namespace: None,
+                    tools: None,
                 },
                 ResponseInputItem {
                     item_type: Some("message".to_string()),
@@ -779,6 +967,9 @@ mod tests {
                     output: None,
                     name: None,
                     arguments: None,
+                    input: None,
+                    namespace: None,
+                    tools: None,
                 },
             ])),
             instructions: Some("Be concise".to_string()),
@@ -794,6 +985,8 @@ mod tests {
                     "required": ["path"]
                 }),
                 strict: Some(true),
+                tools: None,
+                format: None,
             }]),
             tool_choice: None,
             user: None,
@@ -810,5 +1003,119 @@ mod tests {
             converted.messages[2].content[0]["type"],
             serde_json::Value::String("tool_result".to_string())
         );
+    }
+
+    #[test]
+    fn test_convert_codex_responses_lite_additional_tools() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "Built-in tools",
+                            "tools": [
+                                {
+                                    "type": "custom",
+                                    "name": "exec",
+                                    "description": "Run JavaScript",
+                                    "format": {
+                                        "type": "grammar",
+                                        "syntax": "lark",
+                                        "definition": "start: /[\\s\\S]+/"
+                                    }
+                                },
+                                {
+                                    "type": "function",
+                                    "name": "wait",
+                                    "description": "Wait for a running cell",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"cell_id": {"type": "string"}},
+                                        "required": ["cell_id"]
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "description": "Agent tools",
+                            "tools": [{
+                                "type": "function",
+                                "name": "list_agents",
+                                "description": "List agents",
+                                "parameters": {"type": "object", "properties": {}}
+                            }]
+                        }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "Be concise"}]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Inspect the workspace"}]
+                }
+            ]
+        }))
+        .expect("Responses Lite request should deserialize");
+
+        let converted =
+            convert_responses_request_with_routes(&req).expect("should convert Responses Lite");
+        let tools = converted.request.tools.as_ref().expect("converted tools");
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].name, "exec");
+        assert_eq!(tools[1].name, "wait");
+        assert_eq!(tools[2].name, "collaboration__list_agents");
+        assert_eq!(converted.tool_routes["exec"].kind, ResponseToolKind::Custom);
+        assert_eq!(
+            converted.tool_routes["collaboration__list_agents"]
+                .namespace
+                .as_deref(),
+            Some("collaboration")
+        );
+        assert_eq!(converted.request.messages.len(), 1);
+        assert_eq!(converted.request.system.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn test_convert_codex_custom_tool_history() {
+        let req: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5.6-sol",
+            "input": [
+                {"type": "message", "role": "user", "content": "Run a command"},
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_exec",
+                    "name": "exec",
+                    "input": "await tools.exec_command({cmd: \"pwd\"})"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_exec",
+                    "output": "D:/nim"
+                },
+                {"type": "reasoning", "summary": [], "encrypted_content": "opaque"},
+                {"type": "message", "role": "user", "content": "Continue"}
+            ]
+        }))
+        .expect("custom tool history should deserialize");
+
+        let converted = convert_responses_request(&req).expect("custom history should convert");
+        assert_eq!(converted.messages.len(), 4);
+        assert_eq!(converted.messages[1].content[0]["name"], "exec");
+        assert_eq!(
+            converted.messages[1].content[0]["input"]["input"],
+            "await tools.exec_command({cmd: \"pwd\"})"
+        );
+        assert_eq!(converted.messages[2].content[0]["type"], "tool_result");
     }
 }

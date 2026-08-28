@@ -33,7 +33,10 @@ use crate::{
 };
 
 use super::{
-    converter::{convert_chat_request, convert_responses_request},
+    converter::{
+        ResponseToolKind, ResponseToolRoute, convert_chat_request,
+        convert_responses_request_with_routes,
+    },
     types::{
         AssistantMessage, ChatCompletionChunk, ChatCompletionResponse, ChatCompletionsRequest,
         Choice, ChunkChoice, DeltaMessage, DeltaToolCall, DeltaToolCallFunction, ErrorResponse,
@@ -181,8 +184,8 @@ pub async fn post_responses(
         .map(|opts| opts.include_usage)
         .unwrap_or(false);
 
-    let mut anthropic_payload = match convert_responses_request(&payload) {
-        Ok(req) => req,
+    let responses_conversion = match convert_responses_request_with_routes(&payload) {
+        Ok(result) => result,
         Err(err) => {
             return openai_error_response(
                 StatusCode::BAD_REQUEST,
@@ -191,6 +194,8 @@ pub async fn post_responses(
             );
         }
     };
+    let mut anthropic_payload = responses_conversion.request;
+    let response_tool_routes = responses_conversion.tool_routes;
 
     apply_thinking_defaults_from_model_name(&mut anthropic_payload);
 
@@ -247,6 +252,7 @@ pub async fn post_responses(
             input_tokens,
             thinking_enabled,
             conversion_result.tool_name_map,
+            response_tool_routes,
             include_usage,
         )
         .await
@@ -258,6 +264,7 @@ pub async fn post_responses(
             input_tokens,
             thinking_enabled,
             conversion_result.tool_name_map,
+            response_tool_routes,
         )
         .await
     }
@@ -387,6 +394,7 @@ async fn handle_responses_non_stream_request(
     input_tokens: i32,
     thinking_enabled: bool,
     tool_name_map: HashMap<String, String>,
+    response_tool_routes: HashMap<String, ResponseToolRoute>,
 ) -> Response {
     let response = match provider.call_api(request_body).await {
         Ok(resp) => resp,
@@ -406,7 +414,7 @@ async fn handle_responses_non_stream_request(
 
     let mut ctx =
         StreamContext::new_with_thinking(model, input_tokens, thinking_enabled, tool_name_map);
-    let mut state = ResponsesState::new(model, false);
+    let mut state = ResponsesState::new_with_tool_routes(model, false, response_tool_routes);
 
     let _ = state.consume_events(ctx.generate_initial_events());
 
@@ -440,6 +448,7 @@ async fn handle_responses_stream_request(
     input_tokens: i32,
     thinking_enabled: bool,
     tool_name_map: HashMap<String, String>,
+    response_tool_routes: HashMap<String, ResponseToolRoute>,
     include_usage: bool,
 ) -> Response {
     let response = match provider.call_api_stream(request_body).await {
@@ -449,7 +458,8 @@ async fn handle_responses_stream_request(
 
     let mut ctx =
         StreamContext::new_with_thinking(model, input_tokens, thinking_enabled, tool_name_map);
-    let mut state = ResponsesState::new(model, include_usage);
+    let mut state =
+        ResponsesState::new_with_tool_routes(model, include_usage, response_tool_routes);
     let initial_bytes = state.consume_events(ctx.generate_initial_events());
     let stream = create_responses_stream(response, ctx, state, initial_bytes);
 
@@ -643,11 +653,25 @@ fn count_response_input_items(input: Option<&ResponseInput>) -> usize {
     }
 }
 
+fn custom_tool_input(arguments: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("input")
+                .and_then(|input| input.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| arguments.to_string())
+}
+
 #[derive(Debug, Clone)]
 struct ResponseFunctionCallItem {
     item_id: String,
     call_id: String,
     name: String,
+    namespace: Option<String>,
+    kind: ResponseToolKind,
     arguments: String,
     output_index: usize,
     done: bool,
@@ -670,13 +694,23 @@ struct ResponsesState {
     message_started: bool,
     text_content: String,
     function_calls: Vec<ResponseFunctionCallItem>,
+    tool_routes: HashMap<String, ResponseToolRoute>,
     block_to_tool_index: HashMap<i32, usize>,
     output_order: Vec<ResponseOutputRef>,
     usage: Option<Usage>,
 }
 
 impl ResponsesState {
+    #[cfg(test)]
     fn new(model: impl Into<String>, include_usage: bool) -> Self {
+        Self::new_with_tool_routes(model, include_usage, HashMap::new())
+    }
+
+    fn new_with_tool_routes(
+        model: impl Into<String>,
+        include_usage: bool,
+        tool_routes: HashMap<String, ResponseToolRoute>,
+    ) -> Self {
         Self {
             response_id: format!("resp_{}", Uuid::new_v4().simple()),
             created_at: Utc::now().timestamp(),
@@ -687,6 +721,7 @@ impl ResponsesState {
             message_started: false,
             text_content: String::new(),
             function_calls: Vec::new(),
+            tool_routes,
             block_to_tool_index: HashMap::new(),
             output_order: Vec::new(),
             usage: None,
@@ -781,19 +816,35 @@ impl ResponsesState {
         let block_index = data["index"].as_i64().unwrap_or_default() as i32;
         let output_index = self.output_order.len();
         let fc_index = self.function_calls.len();
+        let internal_name = data["content_block"]["name"].as_str().unwrap_or_default();
+        let route = self
+            .tool_routes
+            .get(internal_name)
+            .cloned()
+            .unwrap_or_else(|| ResponseToolRoute {
+                name: internal_name.to_string(),
+                namespace: None,
+                kind: ResponseToolKind::Function,
+            });
         self.output_order
             .push(ResponseOutputRef::FunctionCall(fc_index));
         self.block_to_tool_index.insert(block_index, fc_index);
         self.function_calls.push(ResponseFunctionCallItem {
-            item_id: format!("fc_{}", Uuid::new_v4().simple()),
+            item_id: format!(
+                "{}_{}",
+                match route.kind {
+                    ResponseToolKind::Function => "fc",
+                    ResponseToolKind::Custom => "ctc",
+                },
+                Uuid::new_v4().simple()
+            ),
             call_id: data["content_block"]["id"]
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            name: data["content_block"]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            name: route.name,
+            namespace: route.namespace,
+            kind: route.kind,
             arguments: String::new(),
             output_index,
             done: false,
@@ -860,11 +911,15 @@ impl ResponsesState {
                 let Some(&fc_index) = self.block_to_tool_index.get(&block_index) else {
                     return Vec::new();
                 };
-                let (item_id, output_index) = {
+                let (item_id, output_index, kind) = {
                     let item = &mut self.function_calls[fc_index];
                     item.arguments.push_str(partial_json);
-                    (item.item_id.clone(), item.output_index)
+                    (item.item_id.clone(), item.output_index, item.kind)
                 };
+
+                if kind == ResponseToolKind::Custom {
+                    return Vec::new();
+                }
 
                 vec![self.sse_event(
                     "response.function_call_arguments.delta",
@@ -959,16 +1014,52 @@ impl ResponsesState {
         }
         item.done = true;
         let item_id = item.item_id.clone();
+        let call_id = item.call_id.clone();
+        let name = item.name.clone();
         let output_index = item.output_index;
         let arguments = item.arguments.clone();
-        let item_json = json!({
-            "id": item.item_id,
-            "type": "function_call",
-            "status": "completed",
-            "call_id": item.call_id,
-            "name": item.name,
-            "arguments": item.arguments
-        });
+        let kind = item.kind;
+        let item_json = self.build_function_call_item_json(index, "completed");
+
+        if kind == ResponseToolKind::Custom {
+            let input = custom_tool_input(&arguments);
+            let mut events = Vec::new();
+            if !input.is_empty() {
+                events.push(self.sse_event(
+                    "response.custom_tool_call_input.delta",
+                    json!({
+                        "type": "response.custom_tool_call_input.delta",
+                        "response_id": self.response_id,
+                        "item_id": item_id,
+                        "call_id": call_id,
+                        "output_index": output_index,
+                        "delta": input
+                    }),
+                ));
+            }
+            events.push(self.sse_event(
+                "response.custom_tool_call_input.done",
+                json!({
+                    "type": "response.custom_tool_call_input.done",
+                    "response_id": self.response_id,
+                    "item_id": item_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "output_index": output_index,
+                    "input": input
+                }),
+            ));
+            events.push(self.sse_event(
+                "response.output_item.done",
+                json!({
+                    "type": "response.output_item.done",
+                    "response_id": self.response_id,
+                    "output_index": output_index,
+                    "item": item_json
+                }),
+            ));
+            return events;
+        }
 
         vec![
             self.sse_event(
@@ -1011,14 +1102,28 @@ impl ResponsesState {
 
     fn build_function_call_item_json(&self, index: usize, status: &str) -> serde_json::Value {
         let item = &self.function_calls[index];
-        json!({
-            "id": item.item_id,
-            "type": "function_call",
-            "status": status,
-            "call_id": item.call_id,
-            "name": item.name,
-            "arguments": item.arguments
-        })
+        let mut value = match item.kind {
+            ResponseToolKind::Function => json!({
+                "id": item.item_id,
+                "type": "function_call",
+                "status": status,
+                "call_id": item.call_id,
+                "name": item.name,
+                "arguments": item.arguments
+            }),
+            ResponseToolKind::Custom => json!({
+                "id": item.item_id,
+                "type": "custom_tool_call",
+                "status": status,
+                "call_id": item.call_id,
+                "name": item.name,
+                "input": custom_tool_input(&item.arguments)
+            }),
+        };
+        if let (Some(namespace), Some(object)) = (item.namespace.as_ref(), value.as_object_mut()) {
+            object.insert("namespace".to_string(), json!(namespace));
+        }
+        value
     }
 
     fn build_usage_json(&self) -> serde_json::Value {
@@ -1423,5 +1528,89 @@ mod tests {
         assert_eq!(response["output"][0]["type"], "message");
         assert_eq!(response["output"][0]["content"][0]["text"], "hello");
         assert_eq!(response["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn test_responses_state_restores_custom_tool_call() {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "exec".to_string(),
+            ResponseToolRoute {
+                name: "exec".to_string(),
+                namespace: None,
+                kind: ResponseToolKind::Custom,
+            },
+        );
+        let mut state = ResponsesState::new_with_tool_routes("gpt-5.6-sol", true, routes);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_start",
+            json!({
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "call_1", "name": "exec"}
+            }),
+        )]);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_delta",
+            json!({
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": "{\"input\":\"await tools.exec_command({cmd: 'pwd'})\"}"
+                }
+            }),
+        )]);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_stop",
+            json!({"index": 0}),
+        )]);
+
+        let response = state.build_response_json();
+        assert_eq!(response["output"][0]["type"], "custom_tool_call");
+        assert_eq!(response["output"][0]["call_id"], "call_1");
+        assert_eq!(
+            response["output"][0]["input"],
+            "await tools.exec_command({cmd: 'pwd'})"
+        );
+    }
+
+    #[test]
+    fn test_responses_state_restores_namespace_function_call() {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "collaboration__list_agents".to_string(),
+            ResponseToolRoute {
+                name: "list_agents".to_string(),
+                namespace: Some("collaboration".to_string()),
+                kind: ResponseToolKind::Function,
+            },
+        );
+        let mut state = ResponsesState::new_with_tool_routes("gpt-5.6-sol", false, routes);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_start",
+            json!({
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "call_2",
+                    "name": "collaboration__list_agents"
+                }
+            }),
+        )]);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_delta",
+            json!({
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{}"}
+            }),
+        )]);
+        let _ = state.consume_events(vec![SseEvent::new(
+            "content_block_stop",
+            json!({"index": 0}),
+        )]);
+
+        let response = state.build_response_json();
+        assert_eq!(response["output"][0]["type"], "function_call");
+        assert_eq!(response["output"][0]["name"], "list_agents");
+        assert_eq!(response["output"][0]["namespace"], "collaboration");
     }
 }

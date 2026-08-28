@@ -92,6 +92,12 @@ pub struct ResponseInputItem {
     pub name: Option<String>,
     #[serde(default)]
     pub arguments: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<ResponseToolDefinition>>,
 }
 
 /// Responses 消息内容
@@ -206,6 +212,7 @@ pub struct ChatToolDefinition {
 pub struct ResponseToolDefinition {
     #[serde(rename = "type")]
     pub tool_type: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -214,6 +221,10 @@ pub struct ResponseToolDefinition {
     #[serde(default)]
     #[allow(dead_code)]
     pub strict: Option<bool>,
+    #[serde(default)]
+    pub tools: Option<Vec<ResponseToolDefinition>>,
+    #[serde(default)]
+    pub format: Option<serde_json::Value>,
 }
 
 /// 函数工具定义
